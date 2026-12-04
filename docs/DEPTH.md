@@ -13,7 +13,7 @@
 | M3 | 后缀改写与缓存失效 | 密封/游隙/保持架后缀改写、规则图环检测与上游哈希缓存失效 | `M1`, `M2` | `src/bearing_alias_search/suffix_rewriter/service.py` | `tests/test_suffix_rewriter.py` |
 | M4 | 轴承多路倒排检索 | BM25 词项召回、有效掩码批不变向量编码、尺寸匹配与空命中保护 | `M1`, `M3`, `catalog_db` | `src/bearing_alias_search/bearing_inverted/service.py` | `tests/test_bearing_inverted.py` |
 | M5 | 载荷兼容校准打分 | 动静载荷与 BM25 异构通道分位数/RRF 融合校准与 IPS 位置偏置纠偏 | `M4` | `src/bearing_alias_search/load_compat_scorer/service.py` | `tests/test_load_compat_scorer.py` |
-| M6 | 禁用代用阻断门禁 | 重复业务键规则取值冲突仲裁落库与高温/精密/锥孔代用阻断 | `M4`, `M5`, `catalog_db` | `src/bearing_alias_search/banned_swap_gate/service.py` | `tests/test_banned_swap_gate.py` |
+| M6 | 禁用代用阻断门禁 | 重复业务键规则取值冲突仲裁落库、高温/精密/锥孔代用阻断、撤回生命周期、批次幂等与补证隔离 | `M4`, `M5`, `catalog_db` | `src/bearing_alias_search/banned_swap_gate/service.py` | `tests/test_banned_swap_gate.py`, `tests/test_ruling_lifecycle.py` |
 | M7 | 检索追溯审计账本 | 绑定生效词典版本与配置指纹的追溯记录存储与原子 JSON 快照导出 | `M2`, `M3`, `M5`, `M6`, `catalog_db` | `src/bearing_alias_search/query_trace_audit/service.py` | `tests/test_query_trace_audit.py` |
 
 ## 深度陷阱登记（TRAP）
@@ -28,3 +28,7 @@
 | TRAP-53 | 长短查询动态 Padding 拼批编码污染有效特征导致 `batch=1` 与 `batch=8` 输出偏移 | 为每行构造显式 `valid_mask`，仅在有效槽位内均值聚合与 L2 归一化，误差 `<1e-6` | `src/bearing_alias_search/bearing_inverted/service.py:111` | `tests/test_bearing_inverted.py::TestBearingInverted::test_trap53_batch1_vs_batch8_mixed_length_exact_equivalence` |
 | TRAP-50 | BM25 与载荷余弦异构分数直接相加被单路垄断且受历史首屏位置偏置影响 | 采用分位数与 RRF 秩融合实现通道尺度不变性，叠加截断 IPS 权重纠偏尾部候选 | `src/bearing_alias_search/load_compat_scorer/service.py:94` | `tests/test_load_compat_scorer.py::TestLoadCompatScorer::test_trap50_multiplying_channel_scale_preserves_fused_ranking` |
 | TRAP-14 | 多源禁用代用规则出现重复业务键取值冲突时静默后写覆盖 | 按阻断严格度与标准权威级别确定性仲裁保留规则，冲突明细落入 `banned_swap_conflicts` 并支持导出 | `src/bearing_alias_search/banned_swap_gate/service.py:75` | `tests/test_banned_swap_gate.py::TestBannedSwapGate::test_trap14_duplicate_key_value_conflict_recorded_and_exported` |
+| TRAP-61 | 晚到的禁代撤回记录生效后，现行检索仍引用已作废依据阻断替代件 | 撤回写入追加式 `WITHDRAWN` 事件并把规则窗口截断为半开区间；按 `as_of` 时间点加载有效规则，撤回生效后放行并在依据中声明作废规则不再引用 | `src/bearing_alias_search/banned_swap_gate/service.py` | `tests/test_ruling_lifecycle.py::TestRulingLifecycle::test_trap61_late_withdrawal_releases_candidate_and_cites_voided_basis` |
+| TRAP-62 | 同批规则导入中断后重试，已入账裁决被重复写入、事件与计数膨胀 | 批次账本以 `(batch_id, payload_hash)` 幂等识别，重试回放缓存结果且零写入；事件表唯一约束兜底 | `src/bearing_alias_search/banned_swap_gate/service.py` | `tests/test_ruling_lifecycle.py::TestRulingLifecycle::test_trap62_retried_batch_is_idempotent_and_never_double_books` |
+| TRAP-63 | 后来补证覆盖已经发出的禁代结论，或因单条争议证据整批搁置独立替代件 | 已发裁决不可变，冲突补证进 `swap_rule_quarantine` 隔离；同批独立业务键规则照常入账，隔离项走独立复核路径 | `src/bearing_alias_search/banned_swap_gate/service.py` | `tests/test_ruling_lifecycle.py::TestRulingLifecycle::test_trap63_partial_batch_lands_independent_rulings_while_holding_conflicts` |
+| TRAP-64 | 替代结果只给放行/阻断结论，无法说明依据；事后撤回或补证会改写历史结论 | 每个候选输出 `DecisionBasis`（显式规则/场景策略/撤回后放行/通用资格），追溯记录冻结当时依据与评估时点 | `src/bearing_alias_search/banned_swap_gate/service.py` | `tests/test_ruling_lifecycle.py::TestRulingLifecycle::test_trap64_every_candidate_carries_a_decision_basis` |

@@ -87,10 +87,16 @@ class BearingSearchPipeline:
                 max_temp_c=int(r["max_temp_c"]),
                 standard=r["standard"],
                 reason=r["reason"],
+                evidence_ref=r.get("evidence_ref", f"SEED:{alias_doc['version_tag']}"),
+                effective_from=r.get("effective_from", alias_doc["effective_from"]),
+                effective_to=r.get("effective_to", "9999-12-31T23:59:59Z"),
             )
             for r in alias_doc.get("banned_swaps", [])
         ]
-        rule_report = self.gate.import_rules(swap_rules)
+        rule_report = self.gate.import_rules(
+            swap_rules,
+            batch_id=f"SEED-BATCH:{alias_doc['version_tag']}",
+        )
         return {
             "catalog_skus": sku_count,
             "active_lexicon": published_tag,
@@ -109,6 +115,7 @@ class BearingSearchPipeline:
         query_id: str = "Q-LIVE",
         family: str = "ISO_MULTI_STD",
         enable_ips: bool = True,
+        as_of: str = "",
     ) -> dict[str, Any]:
         lexed = self.lexer.lex(raw_query)
         offset_spans = self.lexer.extract_verified_spans(raw_query)
@@ -132,12 +139,14 @@ class BearingSearchPipeline:
             scoring.candidates,
             scene=scene,
             source_hint=expansion.canonical_series,
+            as_of=as_of,
         )
         trace_rec = self.audit.record_trace(
             expansion=expansion,
             gate_result=gate_res,
             status_code=retrieval.status_code,
             offset_spans=offset_spans,
+            query_id=query_id,
         )
         return {
             "trace_id": trace_rec.trace_id,
@@ -145,12 +154,82 @@ class BearingSearchPipeline:
             "lexicon_version": expansion.lexicon_version_tag,
             "lexicon_hash": expansion.lexicon_content_hash,
             "config_hash": self.config_hash,
+            "evaluated_as_of": gate_res.evaluated_as_of,
             "lexed": lexed.to_dict(),
             "expansion": expansion.to_dict(),
             "retrieval_metrics": retrieval.metrics.to_dict(),
             "approved_candidates": [cand.to_dict() for cand in gate_res.approved],
             "blocked_candidates": [notice.to_dict() for notice in gate_res.blocked],
+            "gate_decisions": [decision.to_dict() for decision in gate_res.decisions],
         }
+
+    def import_swap_rule_batch(
+        self,
+        rules_payload: list[dict[str, Any]],
+        batch_id: str,
+        evidence_ref: str = "",
+    ) -> dict[str, Any]:
+        rules = [
+            BannedSwapRule(
+                source_code=item["source_code"],
+                target_code=item["target_code"],
+                scene=item["scene"],
+                decision=item["decision"],
+                max_temp_c=int(item["max_temp_c"]),
+                standard=item["standard"],
+                reason=item["reason"],
+                evidence_ref=item.get("evidence_ref", evidence_ref),
+                effective_from=item.get("effective_from", "1970-01-01T00:00:00Z"),
+                effective_to=item.get("effective_to", "9999-12-31T23:59:59Z"),
+            )
+            for item in rules_payload
+        ]
+        report = self.gate.import_rules(rules, batch_id=batch_id, evidence_ref=evidence_ref)
+        return report.to_dict()
+
+    def withdraw_swap_ruling(
+        self,
+        rule_key: str,
+        withdrawal_ref: str,
+        reason: str,
+        effective_at: str = "",
+    ) -> dict[str, Any]:
+        record = self.gate.withdraw_rule(
+            rule_key=rule_key,
+            withdrawal_ref=withdrawal_ref,
+            reason=reason,
+            effective_at=effective_at,
+        )
+        return record.to_dict()
+
+    def list_swap_quarantine(self, status: str = "") -> dict[str, Any]:
+        records = self.gate.list_quarantine(status=status)
+        return {"count": len(records), "quarantine": [item.to_dict() for item in records]}
+
+    def release_swap_quarantine(
+        self,
+        quarantine_id: int,
+        review_batch_id: str = "",
+        review_evidence_ref: str = "",
+    ) -> dict[str, Any]:
+        report = self.gate.release_quarantined(
+            quarantine_id=quarantine_id,
+            review_batch_id=review_batch_id,
+            review_evidence_ref=review_evidence_ref,
+        )
+        return report.to_dict()
+
+    def list_swap_withdrawals(self) -> dict[str, Any]:
+        records = self.gate.list_withdrawals()
+        return {"count": len(records), "withdrawals": records}
+
+    def list_swap_rule_events(self, rule_key: str = "") -> dict[str, Any]:
+        records = self.gate.list_rule_events(rule_key=rule_key)
+        return {"count": len(records), "events": records}
+
+    def list_swap_batches(self) -> dict[str, Any]:
+        records = self.gate.list_batches()
+        return {"count": len(records), "batches": records}
 
     def publish_lexicon_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
         entries = tuple(
@@ -233,6 +312,77 @@ class BearingSearchPipeline:
             "offset_alignment_verified": emoji_res["lexed"]["offsets_verified"],
         }
 
+    def run_ruling_lifecycle_demo(self, sample_dir: str | Path) -> dict[str, Any]:
+        """Exercise the full ruling lifecycle: partial batch, retry, late withdrawal, frozen basis."""
+        sample_root = Path(sample_dir)
+        lifecycle_doc = json.loads((sample_root / "swap_ruling_lifecycle.json").read_text(encoding="utf-8"))
+        demo = lifecycle_doc["lifecycle_demo"]
+
+        # 1. Partial batch: an independent replacement ruling lands while a
+        #    conflicting supplement to an issued ruling is quarantined.
+        first_batch = self.import_swap_rule_batch(
+            rules_payload=demo["rules_batch"],
+            batch_id=demo["batch_id"],
+            evidence_ref=demo["evidence_ref"],
+        )
+
+        # 2. Interrupted batch retried: every already-booked ruling is skipped.
+        retry_batch = self.import_swap_rule_batch(
+            rules_payload=demo["rules_batch"],
+            batch_id=demo["batch_id"],
+            evidence_ref=demo["evidence_ref"],
+        )
+
+        # 3. Capture the blocked verdict while the ruling is still active;
+        #    the trace freezes the exact basis cited at this instant.
+        before = self.search_query(
+            raw_query="５３５１２／Ｃ３  équiv",
+            scene="general_motor",
+            required_bore_mm=60.0,
+            required_dynamic_kn=150.0,
+            query_id="LIFE-BEFORE-WD",
+            as_of=demo["as_of_before_withdrawal"],
+        )
+
+        # 4. A late-arriving withdrawal retires the tapered-bore ban.
+        withdrawal = demo["withdrawal"]
+        withdrawn = self.withdraw_swap_ruling(
+            rule_key=withdrawal["rule_key"],
+            withdrawal_ref=withdrawal["withdrawal_ref"],
+            reason=withdrawal["reason"],
+            effective_at=withdrawal["effective_at"],
+        )
+
+        # 5. After the withdrawal instant the voided basis must no longer be
+        #    cited; the substitute is released subject to scene guards.
+        after = self.search_query(
+            raw_query="５３５１２／Ｃ３  équiv",
+            scene="general_motor",
+            required_bore_mm=60.0,
+            required_dynamic_kn=150.0,
+            query_id="LIFE-AFTER-WD",
+            as_of=demo["as_of_after_withdrawal"],
+        )
+
+        # 6. The historical trace still carries the basis cited at that time;
+        #    later evidence or withdrawals never rewrite a frozen conclusion.
+        frozen_trace = self.audit.get_trace(before["trace_id"])
+        return {
+            "first_import": first_batch,
+            "retry_import": retry_batch,
+            "withdrawal": withdrawn,
+            "before_withdrawal_blocked": [b["canonical_code"] for b in before["blocked_candidates"]],
+            "after_withdrawal_approved": [c["canonical_code"] for c in after["approved_candidates"]],
+            "after_withdrawal_basis": after["gate_decisions"],
+            "frozen_before_trace_basis": [
+                decision
+                for decision in (frozen_trace or {}).get("gate_decisions", [])
+                if decision["canonical_code"] == "22212EK/C3"
+            ],
+            "quarantine": self.list_swap_quarantine(status="PENDING"),
+            "events": self.list_swap_rule_events(),
+        }
+
     def state_summary(self, family: str = "ISO_MULTI_STD") -> dict[str, Any]:
         versions = self.ledger.list_versions(family)
         active = self.ledger.get_active_version(family) if versions else None
@@ -243,4 +393,6 @@ class BearingSearchPipeline:
             "versions_count": len(versions),
             "cache_diagnostics": self.rewriter.cache_diagnostics(),
             "conflict_count": len(self.gate.list_conflicts()),
+            "quarantine_pending_count": len(self.gate.list_quarantine(status="PENDING")),
+            "withdrawal_count": len(self.gate.list_withdrawals()),
         }

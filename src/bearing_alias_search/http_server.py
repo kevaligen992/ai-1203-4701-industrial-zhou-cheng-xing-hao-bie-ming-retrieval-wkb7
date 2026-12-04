@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlparse
 from bearing_alias_search.pipeline import BearingSearchPipeline
 from bearing_alias_search.suffix_rewriter.contracts import RewriteCycleError
 from bearing_alias_search.synonym_ledger.contracts import OverlapConflictError, StaleRevisionError
+from bearing_alias_search.banned_swap_gate.contracts import RulingLifecycleError
 
 
 ROUTE_TABLE = [
@@ -22,6 +23,13 @@ ROUTE_TABLE = [
     {"method": "POST", "path": "/api/v1/query", "summary": "Execute bearing alias rewrite, retrieval, scoring, and swap gating"},
     {"method": "GET", "path": "/api/v1/audit/traces", "summary": "Read persisted query trace audit records"},
     {"method": "POST", "path": "/api/v1/audit/export", "summary": "Export atomic JSON snapshot of query audit ledger"},
+    {"method": "POST", "path": "/api/v1/swap-rules/import", "summary": "Idempotent batch import of swap rulings; conflicting later evidence is quarantined"},
+    {"method": "POST", "path": "/api/v1/swap-rules/withdraw", "summary": "Withdraw an issued ruling effective at a stated instant"},
+    {"method": "GET", "path": "/api/v1/swap-rules/withdrawals", "summary": "List withdrawn rulings and their effective times"},
+    {"method": "GET", "path": "/api/v1/swap-rules/events", "summary": "Read the append-only ruling lifecycle event ledger"},
+    {"method": "GET", "path": "/api/v1/swap-rules/batches", "summary": "Read idempotent batch import ledger entries"},
+    {"method": "GET", "path": "/api/v1/swap-rules/quarantine", "summary": "List quarantined supplementary evidence held out of active rulings"},
+    {"method": "POST", "path": "/api/v1/swap-rules/quarantine/release", "summary": "Review and promote one quarantined evidence record through the immutable-ruling path"},
 ]
 
 
@@ -94,6 +102,20 @@ class BearingRequestHandler(BaseHTTPRequestHandler):
                 traces = self.server.pipeline.audit.list_traces(limit=limit, lexicon_version=lexicon_ver)
                 self._send_json(HTTPStatus.OK, {"count": len(traces), "traces": traces})
                 return
+            if path == "/api/v1/swap-rules/withdrawals":
+                self._send_json(HTTPStatus.OK, self.server.pipeline.list_swap_withdrawals())
+                return
+            if path == "/api/v1/swap-rules/events":
+                rule_key = query.get("rule_key", [""])[0]
+                self._send_json(HTTPStatus.OK, self.server.pipeline.list_swap_rule_events(rule_key))
+                return
+            if path == "/api/v1/swap-rules/batches":
+                self._send_json(HTTPStatus.OK, self.server.pipeline.list_swap_batches())
+                return
+            if path == "/api/v1/swap-rules/quarantine":
+                status = query.get("status", [""])[0]
+                self._send_json(HTTPStatus.OK, self.server.pipeline.list_swap_quarantine(status))
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
         except Exception as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
@@ -117,8 +139,51 @@ class BearingRequestHandler(BaseHTTPRequestHandler):
                     query_id=str(body.get("query_id", "HTTP-Q")),
                     family=str(body.get("family", "ISO_MULTI_STD")),
                     enable_ips=bool(body.get("enable_ips", True)),
+                    as_of=str(body.get("as_of", "")),
                 )
                 self._send_json(HTTPStatus.OK, res)
+                return
+            if path == "/api/v1/swap-rules/import":
+                batch_id = str(body.get("batch_id", "")).strip()
+                if not batch_id:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "batch_id is required for idempotent import"})
+                    return
+                rules_payload = body.get("rules", [])
+                if not isinstance(rules_payload, list) or not rules_payload:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "rules must be a non-empty array"})
+                    return
+                report = self.server.pipeline.import_swap_rule_batch(
+                    rules_payload=rules_payload,
+                    batch_id=batch_id,
+                    evidence_ref=str(body.get("evidence_ref", "")),
+                )
+                self._send_json(HTTPStatus.OK, report)
+                return
+            if path == "/api/v1/swap-rules/withdraw":
+                rule_key = str(body.get("rule_key", "")).strip()
+                withdrawal_ref = str(body.get("withdrawal_ref", "")).strip()
+                if not rule_key or not withdrawal_ref:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "rule_key and withdrawal_ref are required"})
+                    return
+                record = self.server.pipeline.withdraw_swap_ruling(
+                    rule_key=rule_key,
+                    withdrawal_ref=withdrawal_ref,
+                    reason=str(body.get("reason", "")),
+                    effective_at=str(body.get("effective_at", "")),
+                )
+                self._send_json(HTTPStatus.OK, record)
+                return
+            if path == "/api/v1/swap-rules/quarantine/release":
+                quarantine_id = int(body.get("quarantine_id", 0))
+                if quarantine_id <= 0:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "quarantine_id is required"})
+                    return
+                report = self.server.pipeline.release_swap_quarantine(
+                    quarantine_id=quarantine_id,
+                    review_batch_id=str(body.get("review_batch_id", "")),
+                    review_evidence_ref=str(body.get("review_evidence_ref", "")),
+                )
+                self._send_json(HTTPStatus.OK, report)
                 return
             if path == "/api/v1/lexicon/publish":
                 pub_res = self.server.pipeline.publish_lexicon_payload(body)
@@ -138,7 +203,7 @@ class BearingRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, receipt.to_dict())
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
-        except (StaleRevisionError, OverlapConflictError) as exc:
+        except (StaleRevisionError, OverlapConflictError, RulingLifecycleError) as exc:
             self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
         except (RewriteCycleError, ValueError, KeyError, json.JSONDecodeError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})

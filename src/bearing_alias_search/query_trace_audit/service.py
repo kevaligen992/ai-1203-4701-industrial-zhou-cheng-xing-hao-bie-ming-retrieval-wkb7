@@ -34,9 +34,11 @@ class QueryTraceAuditService:
         lexicon_hash: str,
         config_hash: str,
         timestamp: str,
+        query_id: str = "",
     ) -> str:
         seed = stable_digest(
             {
+                "query_id": query_id,
                 "raw_query": raw_query,
                 "lexicon_hash": lexicon_hash,
                 "config_hash": config_hash,
@@ -51,6 +53,7 @@ class QueryTraceAuditService:
         gate_result: GateEvaluationResult,
         status_code: str,
         offset_spans: list[dict[str, Any]],
+        query_id: str = "",
     ) -> QueryTraceRecord:
         """Record a complete retrieval trace tied to the active lexicon hash and config hash."""
         now_iso = self._now_iso()
@@ -59,10 +62,14 @@ class QueryTraceAuditService:
             expansion.lexicon_content_hash,
             expansion.config_hash,
             now_iso,
+            query_id=query_id,
         )
         approved_skus = tuple(cand.sku.sku_id for cand in gate_result.approved)
         blocked_skus = tuple(notice.sku_id for notice in gate_result.blocked)
         rewrite_steps = tuple(step.to_dict() for step in expansion.steps)
+        # Freeze the exact basis each verdict cited at query time so later
+        # withdrawals or supplementary evidence can never rewrite history.
+        gate_decisions = tuple(decision.to_dict() for decision in gate_result.decisions)
         record = QueryTraceRecord(
             trace_id=trace_id,
             raw_query=expansion.raw_query,
@@ -76,6 +83,8 @@ class QueryTraceAuditService:
             blocked_skus=blocked_skus,
             rewrite_steps=rewrite_steps,
             offset_spans=tuple(offset_spans),
+            gate_decisions=gate_decisions,
+            evaluated_as_of=gate_result.evaluated_as_of,
             created_at=now_iso,
         )
         payload_json = json.dumps(record.to_dict(), ensure_ascii=False, sort_keys=True)

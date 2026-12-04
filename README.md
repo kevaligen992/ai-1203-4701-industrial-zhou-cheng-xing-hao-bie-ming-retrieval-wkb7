@@ -12,6 +12,7 @@
 - **多路倒排与批一致检索**：融合 BM25 词项、掩码批不变向量余弦与几何尺寸匹配；空命中与全负样本返回约定状态码 `EMPTY_MATCH_SET` 且无除零崩溃。
 - **异构分数校准与位置纠偏**：通过分位数映射与 RRF 秩融合消除跨通道量纲差异，结合 IPS 逆倾向权重纠偏历史首屏点击偏置。
 - **禁用代用拦截与冲突归因**：针对高温窑炉、主轴精密加工与锥孔误代场景执行阻断；重复业务键规则取值冲突写入冲突表并可导出。
+- **裁决生命周期与放行依据**：禁代裁决以追加式事件账本（签发/撤回/隔离）持久化；晚到撤回按生效时间解除阻断且作废依据不再被引用，中断批次按 `batch_id` 幂等重试不重复入账，后补冲突证据进隔离区而不覆盖已发结论；每个替代候选在 `gate_decisions` 中附裁决依据，历史追溯冻结当时依据。
 - **检索追溯账本**：每次检索记录生效词典版本、配置指纹、改写步骤与阻断原因，并支持原子临时文件替换导出 JSON 快照。
 
 ## 快速开始
@@ -29,6 +30,20 @@ PYTHONPATH=src python3 -m bearing_alias_search search \
 
 # 3. 运行脏数据退化演示（生效窗重叠、改写环、重复键冲突、空命中与全角偏移）
 PYTHONPATH=src python3 -m bearing_alias_search demo-dirty
+
+# 3b. 禁代裁决生命周期演示（部分批次入账、中断重试幂等、晚到撤回放行、依据冻结）
+PYTHONPATH=src python3 -m bearing_alias_search demo-rulings
+
+# 3c. 以指定批次号导入规则（重试安全），再撤回一条已发禁代裁决
+PYTHONPATH=src python3 -m bearing_alias_search import-swap-rules \
+  --file sample_data/swap_ruling_lifecycle.json \
+  --section lifecycle_demo --batch-id BATCH-DEMO-RETRY
+PYTHONPATH=src python3 -m bearing_alias_search withdraw-rule \
+  --rule-key "22212E/C3=>22212EK/C3@general_motor" \
+  --withdrawal-ref WD-NOTICE-2026-11-18 \
+  --reason "adapter sleeve re-certified" \
+  --effective-at "2026-11-20T00:00:00Z"
+PYTHONPATH=src python3 -m bearing_alias_search ruling-lifecycle
 
 # 4. 发布下一期词典版本并校验状态回读与原子快照导出
 PYTHONPATH=src python3 -m bearing_alias_search publish-lexicon \
@@ -53,6 +68,10 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 - `GET /api/v1/status`：读取目录规模、当前生效词典版本、缓存诊断与冲突计数
 - `GET /api/v1/lexicon/versions`：查询词典版本历史与冲突记录
 - `POST /api/v1/lexicon/publish`：发布新词典版本（冲突返回 HTTP 409）
-- `POST /api/v1/query`：执行型号改写、检索、校准打分与禁代拦截
+- `POST /api/v1/query`：执行型号改写、检索、校准打分与禁代拦截（可传 `as_of` 做时间点评估，返回逐候选 `gate_decisions` 依据）
 - `GET /api/v1/audit/traces`：按版本查询检索追溯账本
 - `POST /api/v1/audit/export`：原子导出带 SHA-256 校验和的审计快照
+- `POST /api/v1/swap-rules/import`：按 `batch_id` 幂等导入禁代裁决，冲突补证隔离不覆盖
+- `POST /api/v1/swap-rules/withdraw`：登记晚到撤回并指定生效时间
+- `GET /api/v1/swap-rules/withdrawals` / `/events` / `/batches` / `/quarantine`：撤回记录、事件账本、批次账本与隔离区查询
+- `POST /api/v1/swap-rules/quarantine/release`：隔离证据复核放行（仍冲突则继续保留）

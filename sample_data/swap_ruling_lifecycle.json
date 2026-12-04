@@ -1,0 +1,36 @@
+{
+  "lifecycle_demo": {
+    "batch_id": "BATCH-2026.12-RULING-LIFE-01",
+    "evidence_ref": "EVIDENCE-LIFE-01",
+    "rules_batch": [
+      {
+        "source_code": "22212E/C3",
+        "target_code": "22212EK/C3",
+        "scene": "spindle_precision",
+        "decision": "ALLOW",
+        "max_temp_c": 200,
+        "standard": "ISO",
+        "reason": "Independent ruling: adapter-sleeve fitted tapered bore acceptable on this spindle arrangement",
+        "evidence_ref": "EVIDENCE-INDEPENDENT-ALLOW"
+      },
+      {
+        "source_code": "NU208EM/C3",
+        "target_code": "NU208ECP/C3",
+        "scene": "high_temp_kiln",
+        "decision": "ALLOW",
+        "max_temp_c": 150,
+        "standard": "GB",
+        "reason": "Late warehouse note attempting to overturn the issued DIN kiln block without full condition review",
+        "evidence_ref": "EVIDENCE-SUPPLEMENT-CONFLICT"
+      }
+    ],
+    "withdrawal": {
+      "rule_key": "22212E/C3=>22212EK/C3@general_motor",
+      "withdrawal_ref": "WD-NOTICE-2026-11-18",
+      "reason": "Engineering re-certification: tapered bore now mounted with matched adapter sleeve; original mismatch basis voided",
+      "effective_at": "2026-11-20T00:00:00Z"
+    },
+    "as_of_before_withdrawal": "2026-11-10T00:00:00Z",
+    "as_of_after_withdrawal": "2026-11-25T00:00:00Z"
+  }
+}

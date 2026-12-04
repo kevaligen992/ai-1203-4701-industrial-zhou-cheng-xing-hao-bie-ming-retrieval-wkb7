@@ -80,7 +80,16 @@ SCHEMA_STATEMENTS = (
         max_temp_c INTEGER NOT NULL,
         standard TEXT NOT NULL,
         reason TEXT NOT NULL,
-        arbitration_note TEXT NOT NULL
+        arbitration_note TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'ACTIVE',
+        effective_from TEXT NOT NULL DEFAULT '1970-01-01T00:00:00Z',
+        effective_to TEXT NOT NULL DEFAULT '9999-12-31T23:59:59Z',
+        evidence_ref TEXT NOT NULL DEFAULT '',
+        issued_at TEXT NOT NULL DEFAULT '1970-01-01T00:00:00Z',
+        batch_id TEXT NOT NULL DEFAULT 'SEED',
+        withdrawn_at TEXT,
+        withdrawal_reason TEXT,
+        withdrawal_ref TEXT
     )
     """,
     """
@@ -94,6 +103,52 @@ SCHEMA_STATEMENTS = (
         resolution_reason TEXT NOT NULL,
         payload_json TEXT NOT NULL,
         recorded_at TEXT NOT NULL
+    )
+    """,
+    # Append-only event ledger: once written, a ruling (ISSUED) can never be
+    # overwritten by later evidence; only a WITHDRAWN event retires it, and
+    # quarantined evidence stays out of the active rule set (TRAP-61/62/63).
+    """
+    CREATE TABLE IF NOT EXISTS swap_rule_events (
+        event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_type TEXT NOT NULL,
+        rule_key TEXT NOT NULL,
+        batch_id TEXT NOT NULL,
+        evidence_ref TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        event_time TEXT NOT NULL,
+        UNIQUE(batch_id, rule_key, event_type, evidence_ref)
+    )
+    """,
+    # Idempotency ledger: a retried batch short-circuits on its deterministic
+    # payload hash without re-posting any already-booked ruling (TRAP-62).
+    """
+    CREATE TABLE IF NOT EXISTS swap_rule_batches (
+        batch_id TEXT PRIMARY KEY,
+        payload_hash TEXT NOT NULL,
+        status TEXT NOT NULL,
+        total_count INTEGER NOT NULL,
+        issued_count INTEGER NOT NULL,
+        conflict_count INTEGER NOT NULL,
+        quarantined_count INTEGER NOT NULL,
+        skipped_duplicate_count INTEGER NOT NULL,
+        replayed_count INTEGER NOT NULL DEFAULT 0,
+        received_at TEXT NOT NULL,
+        completed_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS swap_rule_quarantine (
+        quarantine_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        rule_key TEXT NOT NULL,
+        batch_id TEXT NOT NULL,
+        evidence_ref TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        reason_code TEXT NOT NULL,
+        reason_detail TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'PENDING',
+        recorded_at TEXT NOT NULL,
+        reviewed_at TEXT
     )
     """,
     """
@@ -112,6 +167,21 @@ SCHEMA_STATEMENTS = (
         created_at TEXT NOT NULL
     )
     """,
+)
+
+
+# Columns added after the initial release; applied as idempotent guarded
+# ALTER TABLE statements so databases created by older snapshots still boot.
+LEGACY_RULE_COLUMN_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("status", "TEXT NOT NULL DEFAULT 'ACTIVE'"),
+    ("effective_from", "TEXT NOT NULL DEFAULT '1970-01-01T00:00:00Z'"),
+    ("effective_to", "TEXT NOT NULL DEFAULT '9999-12-31T23:59:59Z'"),
+    ("evidence_ref", "TEXT NOT NULL DEFAULT ''"),
+    ("issued_at", "TEXT NOT NULL DEFAULT '1970-01-01T00:00:00Z'"),
+    ("batch_id", "TEXT NOT NULL DEFAULT 'SEED'"),
+    ("withdrawn_at", "TEXT"),
+    ("withdrawal_reason", "TEXT"),
+    ("withdrawal_ref", "TEXT"),
 )
 
 
@@ -171,6 +241,15 @@ class BearingCatalogDB:
         with self.transaction() as conn:
             for stmt in SCHEMA_STATEMENTS:
                 conn.execute(stmt)
+            existing_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(banned_swap_rules)").fetchall()
+            }
+            for column_name, column_ddl in LEGACY_RULE_COLUMN_MIGRATIONS:
+                if column_name not in existing_cols:
+                    conn.execute(
+                        f"ALTER TABLE banned_swap_rules ADD COLUMN {column_name} {column_ddl}"
+                    )
 
     def journal_mode(self) -> str:
         with self.transaction() as conn:
@@ -185,6 +264,9 @@ class BearingCatalogDB:
             "bearing_skus",
             "banned_swap_rules",
             "banned_swap_conflicts",
+            "swap_rule_events",
+            "swap_rule_batches",
+            "swap_rule_quarantine",
             "query_trace_records",
         )
         counts: dict[str, int] = {}

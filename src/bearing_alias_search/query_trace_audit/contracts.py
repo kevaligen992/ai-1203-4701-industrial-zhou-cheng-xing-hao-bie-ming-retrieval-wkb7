@@ -20,6 +20,8 @@ class QueryTraceRecord:
     blocked_skus: tuple[str, ...]
     rewrite_steps: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     offset_spans: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    gate_decisions: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    evaluated_as_of: str = ""
     created_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -36,6 +38,8 @@ class QueryTraceRecord:
             "blocked_skus": list(self.blocked_skus),
             "rewrite_steps": list(self.rewrite_steps),
             "offset_spans": list(self.offset_spans),
+            "gate_decisions": list(self.gate_decisions),
+            "evaluated_as_of": self.evaluated_as_of,
             "created_at": self.created_at,
         }
 
